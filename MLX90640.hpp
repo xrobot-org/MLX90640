@@ -337,16 +337,16 @@ class MLX90640
   LibXR::Topic topic_temperature_;
   LibXR::Topic topic_image_;
   LibXR::Topic topic_stats_;
-  LibXR::I2C* i2c_ = nullptr;
+  LibXR::I2CDevice i2c_dev_;
 
   LibXR::RamFS::File cmd_file_;
   bool cmd_registered_ = false;
 
   LibXR::Thread worker_;
   LibXR::Mutex mutex_;
-  LibXR::Semaphore i2c_sem_;
-  LibXR::ReadOperation i2c_read_block_;
-  LibXR::WriteOperation i2c_write_block_;
+  LibXR::Sync<&LibXR::BusDevice::Lock> i2c_lock_;
+  LibXR::Sync<&LibXR::I2CDevice::MemRead> i2c_mem_read_;
+  LibXR::Sync<&LibXR::I2CDevice::MemWrite> i2c_mem_write_;
 
   uint8_t current_subpage_ = 0;
   uint8_t current_mode_ = 1;
