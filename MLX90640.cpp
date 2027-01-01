@@ -11,6 +11,7 @@
 #include "libxr_def.hpp"
 #include "logger.hpp"
 #include "ramfs.hpp"
+#include "semaphore.hpp"
 #include "thread.hpp"
 
 static int ErrorCodeValue(LibXR::ErrorCode error) { return static_cast<int>(error); }
@@ -1177,7 +1178,7 @@ bool MLX90640::SetRefreshRate(uint8_t refresh_rate)
   }
 
   control_register = SetRefreshRateBits(control_register, refresh_rate);
-  const uint16_t updated_control = control_register;
+  [[maybe_unused]] const uint16_t updated_control = control_register;
   last_error_ = WriteWord(i2c_address_, CONTROL_REGISTER, control_register);
   if (last_error_ != LibXR::ErrorCode::OK)
   {
@@ -1200,7 +1201,7 @@ bool MLX90640::SetMode(bool use_chess_mode)
   }
 
   control_register = SetModeBits(control_register, use_chess_mode);
-  const uint16_t updated_control = control_register;
+  [[maybe_unused]] const uint16_t updated_control = control_register;
   last_error_ = WriteWord(i2c_address_, CONTROL_REGISTER, control_register);
   if (last_error_ != LibXR::ErrorCode::OK)
   {
@@ -1399,10 +1400,11 @@ MLX90640::MLX90640(
           LibXR::Topic::CreateTopic<ThermalImage>(param.image_topic_name, nullptr, true)),
       topic_stats_(
           LibXR::Topic::CreateTopic<ThermalStats>(param.stats_topic_name, nullptr, true)),
-      i2c_(std::addressof(i2c)),
+      i2c_dev_(i2c.RegisterDevice(param.i2c_address)),
       cmd_file_(LibXR::RamFS::CreateFile("mlx90640", CommandFunc, this)),
-      i2c_read_block_(i2c_sem_),
-      i2c_write_block_(i2c_sem_)
+      i2c_lock_(LibXR::MakeSync(i2c_dev_.Lock)),
+      i2c_mem_read_(LibXR::MakeSync(i2c_dev_.MemRead)),
+      i2c_mem_write_(LibXR::MakeSync(i2c_dev_.MemWrite))
 {
   if (ramfs != nullptr)
   {
@@ -1642,7 +1644,7 @@ void MLX90640::LogStatsIfDue()
               stats_.max_index, stats_.average_temperature, stats_.center_temperature,
               stats_.bad_pixel_count);
 
-  const auto raw_minmax = std::minmax_element(
+  [[maybe_unused]] const auto raw_minmax = std::minmax_element(
       frame_buffer_.words.begin(), frame_buffer_.words.begin() + PIXEL_WORD_COUNT);
   XR_LOG_INFO(
       "MLX90640 raw: sp=%u status=0x%04X ctrl=0x%04X "
@@ -1857,10 +1859,12 @@ LibXR::ErrorCode MLX90640::ReadWords(uint8_t slave_addr, uint16_t start_address,
     const std::size_t byte_offset = word_offset * 2U;
     const uint16_t address = static_cast<uint16_t>(start_address + word_offset);
 
+    ASSERT(slave_addr == i2c_address_);
+    UNUSED(slave_addr);
     const auto ec =
-        i2c_->MemRead(slave_addr, address,
+        i2c_mem_read_(address,
                       LibXR::RawData(raw_buffer_.data() + byte_offset, chunk_bytes),
-                      i2c_read_block_, LibXR::I2C::MemAddrLength::BYTE_16);
+                      LibXR::I2C::MemAddrLength::BYTE_16);
     if (ec != LibXR::ErrorCode::OK)
     {
       XR_LOG_ERROR("MLX90640 bus: read failed: addr=0x%02X reg=0x%04X words=%u ec=%d",
@@ -1886,12 +1890,13 @@ LibXR::ErrorCode MLX90640::ReadWords(uint8_t slave_addr, uint16_t start_address,
 LibXR::ErrorCode MLX90640::WriteWord(uint8_t slave_addr, uint16_t write_address,
                                      uint16_t data)
 {
+  ASSERT(slave_addr == i2c_address_);
+  UNUSED(slave_addr);
   uint8_t bytes[2] = {static_cast<uint8_t>((data >> 8U) & 0xFFU),
                       static_cast<uint8_t>(data & 0xFFU)};
 
-  const auto ec =
-      i2c_->MemWrite(slave_addr, write_address, LibXR::ConstRawData(bytes, 2U),
-                     i2c_write_block_, LibXR::I2C::MemAddrLength::BYTE_16);
+  const auto ec = i2c_mem_write_(write_address, LibXR::ConstRawData(bytes, 2U),
+                                 LibXR::I2C::MemAddrLength::BYTE_16);
   if (ec != LibXR::ErrorCode::OK)
   {
     XR_LOG_ERROR("MLX90640 bus: write failed: addr=0x%02X reg=0x%04X data=0x%04X ec=%d",
@@ -1904,7 +1909,14 @@ void MLX90640::SetFrequency(int freq)
 {
   if (freq > 0)
   {
-    const auto ec = i2c_->SetConfig({static_cast<uint32_t>(freq)});
+    auto guard = i2c_lock_();
+    if (guard.Error() != LibXR::ErrorCode::OK)
+    {
+      XR_LOG_WARN("MLX90640 failed to lock I2C bus for %d Hz: %d", freq,
+                  static_cast<int>(guard.Error()));
+      return;
+    }
+    const auto ec = i2c_dev_.GetBus().SetConfig({static_cast<uint32_t>(freq)});
     if (ec != LibXR::ErrorCode::OK)
     {
       XR_LOG_WARN("MLX90640 failed to set I2C frequency to %d Hz", freq);
@@ -1914,12 +1926,43 @@ void MLX90640::SetFrequency(int freq)
 
 LibXR::ErrorCode MLX90640::GeneralReset()
 {
-  constexpr uint8_t general_call_reset = 0x06;
-  const auto ec =
-      i2c_->Write(0x00, LibXR::ConstRawData(&general_call_reset, 1U), i2c_write_block_);
-  if (ec != LibXR::ErrorCode::OK)
+  auto guard = i2c_lock_();
+  if (guard.Error() != LibXR::ErrorCode::OK)
   {
-    XR_LOG_WARN("MLX90640 bus: general-call reset failed: ec=%d", static_cast<int>(ec));
+    XR_LOG_WARN("MLX90640 bus: failed to lock I2C for general-call reset: ec=%d",
+                static_cast<int>(guard.Error()));
+    return guard.Error();
   }
-  return ec;
+
+  struct ResetWaitState
+  {
+    LibXR::Semaphore sem{0};
+    LibXR::ErrorCode result = LibXR::ErrorCode::FAILED;
+  } wait_state;
+
+  constexpr uint8_t general_call_reset = 0x06;
+  auto cb = LibXR::I2C::Callback::Create(
+      [](bool in_isr, ResetWaitState* state, LibXR::ErrorCode err)
+      {
+        state->result = err;
+        state->sem.PostFromCallback(in_isr);
+      },
+      &wait_state);
+
+  const auto submit_ec = i2c_dev_.GetBus().WriteData(
+      0x00U, LibXR::ConstRawData(&general_call_reset, 1U), cb);
+  if (submit_ec != LibXR::ErrorCode::OK)
+  {
+    XR_LOG_WARN("MLX90640 bus: general-call reset submit failed: ec=%d",
+                static_cast<int>(submit_ec));
+    return submit_ec;
+  }
+
+  (void)wait_state.sem.Wait();
+  if (wait_state.result != LibXR::ErrorCode::OK)
+  {
+    XR_LOG_WARN("MLX90640 bus: general-call reset failed: ec=%d",
+                static_cast<int>(wait_state.result));
+  }
+  return wait_state.result;
 }
